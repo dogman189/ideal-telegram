@@ -1,6 +1,6 @@
 import threading, time
 import numpy as np
-import sounddevice as sd
+import pyaudio as pa
 import serial
 import tkinter as tk
 import matplotlib.pyplot as plt
@@ -13,6 +13,7 @@ fs = 44100
 buffer_seconds = 0.1
 
 latest_val = 0
+audio_buffer = deque(maxlen=8192)  # Buffer for audio samples for visualization
 
 def serial_reader():
     global latest_val
@@ -35,26 +36,29 @@ def serial_reader():
         except Exception:
             pass
 
-def audio_callback(outdata, frames, time_, status):
-    global latest_val
-    if status:
-        
-        pass
-    t = (np.arange(frames) + audio_callback.frame) / fs
-    audio_callback.frame += frames
+def audio_callback(in_data, frame_count, time_info, status):
+    global latest_val, audio_buffer
+    t = (np.arange(frame_count) + audio_callback.frame) / fs
+    audio_callback.frame += frame_count
     
     freq = np.interp(latest_val, [0, 1023], [150, 3000])
     amp  = np.interp(latest_val, [0, 1023], [0.02, 0.35])
-    outdata[:] = (amp * np.sin(2*np.pi*freq*t)).reshape(-1,1)
+    data = amp * np.sin(2 * np.pi * freq * t)
+    
+    audio_buffer.extend(data)
+    
+    return (data.astype(np.float32).tobytes(), pa.paContinue)
 audio_callback.frame = 0
 
 def main():
+    global p, stream
+    p = pa.PyAudio()
     t = threading.Thread(target=serial_reader, daemon=True)
     t.start()
     print("Starting audio stream. Make noise near mic.")
     
-    stream = sd.OutputStream(channels=1, samplerate=fs, callback=audio_callback, blocksize=1024)
-    stream.start()
+    stream = p.open(format=pa.paFloat32, channels=1, rate=fs, output=True,
+                    frames_per_buffer=1024, stream_callback=audio_callback)
     
     root = tk.Tk()
     root.title("Arduino Data Monitor")
@@ -69,23 +73,27 @@ def main():
     amp_label.pack(pady=10)
     
     # Matplotlib integration
-    fig = plt.Figure(figsize=(6, 4), dpi=100)
-    ax = fig.add_subplot(111)
-    ax.set_title("Sensor Value over Time")
-    ax.set_xlabel("Time (s)")
-    ax.set_ylabel("Value")
-    ax.set_ylim(0, 1023)
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6, 8), dpi=100)
+    ax1.set_title("Sensor Value over Time")
+    ax1.set_xlabel("Time (s)")
+    ax1.set_ylabel("Value")
+    ax1.set_ylim(0, 1023)
+    
+    ax2.set_title("Audio Spectrum")
+    ax2.set_xlabel("Frequency (Hz)")
+    ax2.set_ylabel("Amplitude")
+    ax2.set_xlim(0, 5000)
     
     canvas = FigureCanvasTkAgg(fig, master=root)
     canvas.draw()
     canvas.get_tk_widget().pack(pady=10)
     
-    data = deque(maxlen=200)  # Keep last 200 points
+    sensor_data = deque(maxlen=200)  # Keep last 200 points
     times = deque(maxlen=200)
     start_time = time.time()
     
     def update_labels():
-        global latest_val
+        global latest_val, audio_buffer
         value_label.config(text=f"Value: {latest_val}")
         
         freq = np.interp(latest_val, [0, 1023], [150, 3000])
@@ -94,28 +102,43 @@ def main():
         amp = np.interp(latest_val, [0, 1023], [0.02, 0.35])
         amp_label.config(text=f"Amplitude: {amp:.2f}")
         
-        # Update plot
+        # Update sensor plot
         current_time = time.time() - start_time
         times.append(current_time)
-        data.append(latest_val)
+        sensor_data.append(latest_val)
         
-        ax.cla()
-        ax.plot(times, data, color='blue')
-        ax.set_title("Sensor Value over Time")
-        ax.set_xlabel("Time (s)")
-        ax.set_ylabel("Value")
-        ax.set_ylim(0, 1023)
+        ax1.cla()
+        ax1.plot(times, sensor_data, color='blue')
+        ax1.set_title("Sensor Value over Time")
+        ax1.set_xlabel("Time (s)")
+        ax1.set_ylabel("Value")
+        ax1.set_ylim(0, 1023)
         if times:
-            ax.set_xlim(max(0, times[-1] - 20), times[-1] + 1)  # Show last 20 seconds
+            ax1.set_xlim(max(0, times[-1] - 20), times[-1] + 1)  # Show last 20 seconds
+        
+        # Update audio spectrum
+        if len(audio_buffer) > 0:
+            audio_array = np.array(audio_buffer)
+            fft = np.abs(np.fft.rfft(audio_array))
+            freqs = np.fft.rfftfreq(len(audio_array), 1 / fs)
+            
+            ax2.cla()
+            ax2.plot(freqs, fft, color='red')
+            ax2.set_title("Audio Spectrum")
+            ax2.set_xlabel("Frequency (Hz)")
+            ax2.set_ylabel("Amplitude")
+            ax2.set_xlim(0, 5000)
+        
         canvas.draw()
         
-        root.after(100, update_labels)  # Update every 100 ms
+        root.after(10, update_labels)  # Update every 100 ms
     
     update_labels()
     
     def on_closing():
-        stream.stop()
+        stream.stop_stream()
         stream.close()
+        p.terminate()
         root.destroy()
     
     root.protocol("WM_DELETE_WINDOW", on_closing)
