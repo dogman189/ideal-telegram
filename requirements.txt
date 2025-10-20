@@ -1,0 +1,6 @@
+numpy
+pyaudio
+serial
+tk
+matplotlib
+sounddevice
